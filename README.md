@@ -1,5 +1,11 @@
 # LLM Explainer: Qwen, DeepSeek, GLM
 
+**Open the site: [English](https://gibeomshin.github.io/llm-architecture-explainer/#en) | [中文](https://gibeomshin.github.io/llm-architecture-explainer/#zh)**
+
+An interactive page that shows, step by step, how a language model computes the next word, and how the designs of Qwen3.5, Qwen4, DeepSeek-V4.1 and GLM-5.3 differ.
+
+## Files
+
 Open `index.html`. English at `#en`, Chinese at `#zh`. Everything it needs is in this folder, so it can be hosted as is.
 
 | File | What it is |
