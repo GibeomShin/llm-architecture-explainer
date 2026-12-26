@@ -203,6 +203,13 @@ function compare(sz) {
   const rows = [['szVec', 'x', m => m.hidden, big], ['szMlp', 'f', m => m.layers[0].ffn[0][2], big], ['szQkv', 'm', q, big], ['szLay', 'w', m => m.layers.length, big], ['szPar', 'w', sum, bn]];
   $('versus').innerHTML = rows.map(([k, r, f, show]) => { const v = sz.map(s => f(s[1])), top = Math.max(...v), up = v.at(-1) / v[0]; return `<div style="--part:var(--${r === 'w' ? 'ink' : 'c-' + r})"><b>${t(k)}</b><em>${up === 1 ? t('szSame') : '× ' + up.toFixed(1)}</em>${sz.map(([id, m], i) => `<span class="${id === model ? 'on' : ''}"><small>${m.name.split('-')[1]}</small><i style="width:${v[i] / top * 58}%"></i>${show(v[i])}</span>`).join('')}</div>` }).join('');
 }
+// every released model: which layers use attention, then its main sizes to scale
+function everyone() {
+  const all = Object.entries(MODELS), short = m => m.name.replace('-35B-A3B', '').replace('-Flash-1214', '').replace('-Flash', ''), on = k => k === model ? 'on' : '';
+  $('strips').innerHTML = all.map(([k, m]) => `<div class="${on(k)}"><span>${short(m)}</span><span class="cells" aria-hidden="true">${m.layers.map(l => `<i class="${l.kind}"></i>`).join('')}</span><span>${t('evC').replace('#', m.layers.filter(l => l.kind === 'attn').length).replace('@', m.layers.length)}</span></div>`).join('');
+  const total = m => parseFloat(m.nums[0][0]), used = m => m.layers.some(l => l.experts) ? parseFloat(m.nums[1][0]) : total(m), count = v => zh ? big(Math.round(v * 10)) + ' 亿' : v + 'B', context = m => +m.nums.at(-1)[0].replace(/,/g, '');
+  $('bars4').innerHTML = [['szVec', 'c-x', m => m.hidden, big], ['szPar', 'ink', total, count], ['szUse', 'c-f', used, count], ['szCtx', 'c-m', context, big]].map(([key, color, f, show]) => { const top = Math.max(...all.map(([, m]) => f(m))); return `<div style="--part:var(--${color})"><b>${t(key)}</b>${all.map(([k, m]) => `<span class="${on(k)}"><small>${short(m)}</small><i style="width:${Math.max(.8, f(m) / top * 38)}%"></i>${show(f(m))}</span>`).join('')}</div>` }).join('');
+}
 function thumb(k) { const d = DESIGN[k], c = r => `var(--c-${r})`; let s = ''; for (let i = 0; i < d.lines; i++) s += `<path d="M2 ${6 + i * 4}H206" stroke="${c('x')}" stroke-width="${d.lines > 1 ? 2 : 5}"/>`;
   for (let l = 0; l < 4; l++) { const x = 8 + l * 50, attn = k === 'deepseek' || l === 3; s += `<rect x="${x}" y="25" width="19" height="38" rx="3" fill="${c('m')}" opacity="${attn ? 1 : .45}"/>` + (k === 'deepseek' && l > 1 ? `<rect x="${x}" y="25" width="8" height="38" rx="3" fill="${c('k')}"/>` : '') + (d.moe[l] ? Array.from({length: 8}, (_, i) => `<rect x="${x + 22 + (i % 2) * 10}" y="${25 + (i >> 1) * 10}" width="8" height="8" fill="${c('f')}" opacity="${(i * 5 + l) % 8 < 2 ? 1 : .35}"/>`).join('') : `<rect x="${x + 22}" y="25" width="18" height="38" rx="3" fill="${c('f')}"/>`) + (d.ng && l === 1 ? `<rect x="${x - 7}" y="14" width="12" height="9" fill="${c('g')}"/>` : '') }
   return `<svg viewBox="0 0 208 66" aria-hidden="true">${s}</svg>` }
@@ -215,7 +222,7 @@ function paint() {
   $('words').innerHTML = V.map((w, i) => `<button data-w="${i}">${esc(w)}</button>`).join('');
   $('play').textContent = t(timer ? 'pause' : 'play');
   $('jump').innerHTML = Object.entries(MODELS).filter(([, m]) => !m.like).map(([k, m]) => `<button data-m="${k}" aria-pressed="${k === fam}"><b>${m.name.replace('-1214', '')}${sizes(k).slice(1).map(s => ' / ' + s[1].name.split('-').at(-1)).join('')}</b>${thumb(k)}<span>${D(DESIGN[k].short)}</span></button>`).join('');
-  const sz = sizes(fam); $('size').hidden = sz.length < 2; compare(sz); $('sizes').innerHTML = sz.map(([k, m]) => `<button data-m="${k}" aria-pressed="${k === model}">${m.name}</button>`).join('');
+  const sz = sizes(fam); $('size').hidden = sz.length < 2; compare(sz); everyone(); $('sizes').innerHTML = sz.map(([k, m]) => `<button data-m="${k}" aria-pressed="${k === model}">${m.name}</button>`).join('');
   $('links').innerHTML = Object.values(MODELS).map(m => `<a href="https://huggingface.co/${m.repo}">${m.name}</a>`).join(' · ');
   real(); flow(); panel();
 }
