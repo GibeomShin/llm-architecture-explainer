@@ -22,8 +22,8 @@ function makeTower({t, D, big, lang, still, model, picks}) {
     const sheets = () => { const a = x; for (let i = 0; i < sheetN; i++) { const g = new THREE.BoxGeometry(.05, 1, Math.min(SHEET, M.vocab / U - i * SHEET)), o = new THREE.Mesh(g, mats.x); o.position.set(x, 0, z); o.add(lines(g)); o.userData = {layer: 0, m: E, i: 0}; world.add(o); plates.push(o); x += .1 } span.push([a, x, z]); x += PAD };
     // each small plate stands for one expert, height = vector width, length = expert width
     const pool = (layer, e, i, m) => {
-      const w = e.w / U, deep = Math.ceil(e.n / M.across), o = new THREE.InstancedMesh(new THREE.BoxGeometry(.045, 1, w * .86), exMat, e.n);
-      for (let k = 0; k < e.n; k++) { dummy.position.set(x + Math.floor(k / M.across) * .09, 0, z + (k % M.across - (M.across - 1) / 2) * w); dummy.updateMatrix(); o.setMatrixAt(k, dummy.matrix); o.setColorAt(k, tint.off) }
+      const w = e.w / U, n = e.n / (e.per || 1), deep = Math.ceil(n / M.across), o = new THREE.InstancedMesh(new THREE.BoxGeometry(.045, (e.h || U) / U, w * .86), exMat, n);
+      for (let k = 0; k < n; k++) { dummy.position.set(x + Math.floor(k / M.across) * .09, 0, z + (k % M.across - (M.across - 1) / 2) * w); dummy.updateMatrix(); o.setMatrixAt(k, dummy.matrix); o.setColorAt(k, tint.off) }
       o.userData = {layer, m, i, x0: x, x1: x + deep * .09, z}; o.position.set(0, 0, 0); world.add(o); pools.push(o); x += deep * .09 + .2;
     };
     const rail = (a, b) => { const d = b.clone().sub(a), o = new THREE.Mesh(new THREE.BoxGeometry(Math.abs(d.x) + .05, .05, Math.abs(d.z) + .05), railMat); o.position.copy(a).add(b).multiplyScalar(.5); world.add(o) };
@@ -35,7 +35,7 @@ function makeTower({t, D, big, lang, still, model, picks}) {
     span.push([x - .3, x + .2, z]); path.at(-1).x += .4; path.forEach((p, i) => i && rail(path[i - 1], p));
     legs = path.map((p, i) => i ? p.distanceTo(path[i - 1]) : 0); total = legs.reduce((a, b) => a + b); const right = Math.max(...path.map(p => p.x)); midX = (right + path[0].x) / 2; midZ = z / 2; reach = Math.hypot(right - path[0].x, z + 3.6) * 1.12;
   }
-  const parts = l => { const L = M.layers[l - 1]; return lists[l] ??= [...L.mats, ...L.ffn, ...(L.experts ? [Object.assign(['Experts', M.hidden, L.experts.w, 'mlp', [`${L.experts.n} experts, ${L.experts.pick} used per token. One plate per expert, each holds three matrices of this size`, `${L.experts.n} 个专家，每个词元用 ${L.experts.pick} 个。每片代表一个专家，各含三个这种尺寸的矩阵`], 3 * L.experts.n], {pool: true})] : [])] };
+  const parts = l => { const L = M.layers[l - 1]; return lists[l] ??= [...L.mats, ...L.ffn, ...(L.experts ? [Object.assign(['Experts', L.experts.h || M.hidden, L.experts.w, 'mlp', L.experts.per ? [`${L.experts.n} experts, ${L.experts.pick} used per token. One plate stands for ${L.experts.per} experts, and each expert holds three matrices of this size`, `${L.experts.n} 个专家，每个词元用 ${L.experts.pick} 个。每片代表 ${L.experts.per} 个专家，每个专家含三个这种尺寸的矩阵`] : [`${L.experts.n} experts, ${L.experts.pick} used per token. One plate per expert, each holds three matrices of this size`, `${L.experts.n} 个专家，每个词元用 ${L.experts.pick} 个。每片代表一个专家，各含三个这种尺寸的矩阵`], 3 * L.experts.n], {pool: true})] : [])] };
   const listOf = l => l === 0 || l === N + 1 ? [E] : parts(l);
   build();
   const along = k => { let d = k * total, i = 1; while (i < path.length - 1 && d > legs[i]) d -= legs[i++]; return path[i - 1].clone().lerp(path[i], Math.min(1, d / legs[i])) };

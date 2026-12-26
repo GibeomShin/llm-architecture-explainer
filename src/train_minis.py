@@ -1,7 +1,7 @@
-# Trains the three newer miniatures (Qwen4, GLM-5.3, DeepSeek-V4.1 designs) on the same sentences as train_mini.py.
-# usage: python train_minis.py <qwen4|glm|deepseek> <steps> <seed>
+# Trains the four newer miniatures (Qwen4, GLM-5.3, DeepSeek-V4.1, Kimi K3.1 designs) on the same sentences as train_mini.py.
+# usage: python train_minis.py <qwen4|glm|deepseek|kimi> <steps> <seed>
 # Parameter names follow transformers (qwen4_moe, glm5_next), so check_minis.py can load them into the official classes.
-# DeepSeek-V4.1 follows the inference code in its model repository.
+# DeepSeek-V4.1 follows the inference code in its model repository, Kimi K3.1 the modeling code of Kimi K3 plus the index named in its weight files.
 import torch, sys, os, time, random, math, torch.nn as nn, torch.nn.functional as F
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'train_mini.py')).read()
 words = dict(random=random); exec(src[src.index("A=['cat'"):src.index('cfg=')], words); pick, V, ix = words['pick'], words['V'], words['ix']
@@ -52,13 +52,16 @@ class DeltaNet(nn.Module):  # Qwen4: 1 query/key head, 2 value heads
 class Forget(nn.Module):
     def __init__(s): super().__init__(); s.f_a_proj = lin(H, D); s.f_b_proj = lin(D, 2 * D); s.dt_bias = nn.Parameter(torch.empty(2 * D).uniform_(-5, -2.5)); s.A_log = nn.Parameter(torch.zeros(2))
     def forward(s, x): return -5 * sg(s.A_log.exp()[:, None] * (s.f_b_proj(s.f_a_proj(x)) + s.dt_bias).unflatten(-1, (2, D)))
-class KDA(nn.Module):  # GLM: two heads, one forget rate per memory row
-    def __init__(s):
-        super().__init__(); s.q_proj, s.k_proj, s.v_proj = lin(H, 2 * D), lin(H, 2 * D), lin(H, 2 * D); s.conv1d = Conv(6 * D); s.forget_gate = Forget(); s.b_proj = lin(H, 2)
-        s.g_a_proj, s.g_b_proj = lin(H, D), lin(D, 2 * D); s.o_norm = Norm(D, eps=1e-5); s.o_proj = lin(2 * D, H)
+class KDA(nn.Module):  # GLM and Kimi: two heads, one forget rate per memory row. full: Kimi's output gate is one matrix
+    def __init__(s, full=False):
+        super().__init__(); s.full = full; s.q_proj, s.k_proj, s.v_proj = lin(H, 2 * D), lin(H, 2 * D), lin(H, 2 * D); s.conv1d = Conv(6 * D); s.forget_gate = Forget(); s.b_proj = lin(H, 2)
+        
+        if full: s.g_proj = lin(H, 2 * D)
+        else: s.g_a_proj, s.g_b_proj = lin(H, D), lin(D, 2 * D)
+        s.o_norm = Norm(D, eps=1e-5); s.o_proj = lin(2 * D, H)
     def forward(s, x):
         q, k, v = [z.unflatten(-1, (2, D)) for z in s.conv1d(torch.cat((s.q_proj(x), s.k_proj(x), s.v_proj(x)), -1)).chunk(3, -1)]
-        return s.o_proj((s.o_norm(memory(q, k, v, s.forget_gate(x).exp()[..., None], sg(s.b_proj(x)))) * sg(s.g_b_proj(s.g_a_proj(x)).unflatten(-1, (2, D)))).flatten(-2))
+        return s.o_proj((s.o_norm(memory(q, k, v, s.forget_gate(x).exp()[..., None], sg(s.b_proj(x)))) * sg((s.g_proj(x) if s.full else s.g_b_proj(s.g_a_proj(x))).unflatten(-1, (2, D)))).flatten(-2))
 
 GROUP, BUDGET, WIN = 2, 3, 4   # tokens per index group, groups read, DeepSeek window
 def choose(score, T, ratio, budget):
@@ -105,6 +108,22 @@ class MLA(nn.Module):
         sc = s.indexer(x.detach(), qr.detach()); ch, ok = choose(sc, x.shape[1], GROUP, BUDGET); o, dense = attend(q, k, v, ch); s.aux = teach(sc, grouped(dense, sc.shape[-1]), ok)
         return s.o_proj(o.transpose(1, 2).flatten(-2))
 
+SHARE, PICKS = 2, 5   # Kimi: numbers of K that all heads share, single tokens read
+class KIndex(nn.Module):
+    def __init__(s): super().__init__(); s.wq_b = lin(12, 2 * D); s.wk = lin(H, D); s.k_norm = nn.LayerNorm(D, eps=1e-6); s.weights_proj = lin(H, 2)
+    def forward(s, x, qr): return ((torch.einsum('bthd,bgd->bthg', s.wq_b(qr).unflatten(-1, (2, D)), s.k_norm(s.wk(x))) * D ** -.5).relu() * (s.weights_proj(x) * 2 ** -.5)[..., None]).sum(2)
+class GatedMLA(nn.Module):  # Kimi
+    picks = PICKS
+    def __init__(s):
+        super().__init__(); s.q_a_proj = lin(H, 12); s.q_a_layernorm = Norm(12); s.q_b_proj = lin(12, 4 * D); s.kv_a_proj_with_mqa = lin(H, D + SHARE); s.kv_a_layernorm = Norm(D)
+        s.kv_b_proj = lin(D, 4 * (2 * D - SHARE)); s.g_proj = lin(H, 4 * D); s.o_proj = lin(4 * D, H); s.indexer = KIndex()
+    def forward(s, x):
+        T = x.shape[1]; qr = s.q_a_layernorm(s.q_a_proj(x)); q = s.q_b_proj(qr).unflatten(-1, (4, D)).transpose(1, 2); c, kr = s.kv_a_proj_with_mqa(x).split((D, SHARE), -1)
+        k, v = s.kv_b_proj(s.kv_a_layernorm(c)).unflatten(-1, (4, 2 * D - SHARE)).transpose(1, 2).split((D - SHARE, D), -1); k = torch.cat((k, kr[:, None].expand(-1, 4, -1, -1)), -1)
+        sc = s.indexer(x.detach(), qr.detach()); ch, ok = choose(sc, T, 1, s.picks); full = q @ k.transpose(-1, -2) / D ** .5
+        s.aux = teach(sc, full.masked_fill(~ok, -math.inf).softmax(-1).mean(1).detach(), ok)
+        return s.o_proj((full.masked_fill(~ch[:, None], -math.inf).softmax(-1) @ v).transpose(1, 2).flatten(-2) * sg(s.g_proj(x)))
+
 RD = 4  # DeepSeek: last 4 of 8 numbers rotate
 class Window(nn.Module):
     """Latest 4 tokens in full; from layer 3 on also the best 3 compressed entries (2 tokens -> 1). Layer 3 makes the cache and the index, layer 4 reuses both."""
@@ -128,6 +147,19 @@ class Window(nn.Module):
 class MLP(nn.Module):
     def __init__(s, w, lim): super().__init__(); s.gate_proj, s.up_proj, s.down_proj = lin(H, w), lin(H, w), lin(w, H); s.lim = lim
     def forward(s, x): g, u = s.gate_proj(x), s.up_proj(x); g, u = (g.clamp(max=10), u.clamp(-10, 10)) if s.lim else (g, u); return s.down_proj(silu(g) * u)
+situ = lambda g, u: 4 * torch.tanh(g / 4) * sg(g) * 25 * torch.tanh(u / 25)
+class KMLP(nn.Module):  # Kimi
+    def __init__(s, w): super().__init__(); s.gate_proj, s.up_proj, s.down_proj = lin(H, w), lin(H, w), lin(w, H)
+    def forward(s, x): return s.down_proj(situ(s.gate_proj(x), s.up_proj(x)))
+class Latent(nn.Module):
+    """Kimi: the experts work on a vector of half the width."""
+    def __init__(s): super().__init__(); s.gate = Router(); s.experts = nn.Module(); s.experts.gate_up_proj = par(EX, 2 * WIDE, D); s.experts.down_proj = par(EX, D, WIDE); s.shared_experts = KMLP(WIDE); s.routed_expert_down_proj, s.routed_expert_up_proj = lin(H, D), lin(D, H); s.routed_expert_norm = Norm(D, eps=1e-5)
+    def forward(s, x):
+        p = sg(x @ s.gate.weight.T); w, i = p.topk(PICK, -1); full = torch.zeros_like(p).scatter(-1, i, w / w.sum(-1, keepdim=True))
+        g, u = F.linear(s.routed_expert_down_proj(x), s.experts.gate_up_proj.flatten(0, 1)).unflatten(-1, (EX, 2 * WIDE)).chunk(2, -1); y = (torch.einsum('btew,ehw->bteh', situ(g, u), s.experts.down_proj) * full[..., None]).sum(-2)
+        m = (p / p.sum(-1, keepdim=True)).mean((0, 1)); s.bal = (m * (m * EX).log()).sum() + ((full > 0).float().mean((0, 1)) * m).sum() * .2
+        return s.routed_expert_up_proj(s.routed_expert_norm(y)) + s.shared_experts(x)
+
 class Experts(nn.Module):
     def __init__(s): super().__init__(); s.gate_up_proj = par(EX, 2 * WIDE, H); s.down_proj = par(EX, H, WIDE)
 class Router(nn.Module):
@@ -186,6 +218,21 @@ class Engram(nn.Module):  # DeepSeek
     def __init__(s): super().__init__(); s.embed = Ngram(4, 61, len(V) - 1); s.wkv = lin(24, H * (S + 1)); s.qk_weight = nn.Parameter(torch.ones(S, H))
     def forward(s, x, ids): kv = s.wkv(s.embed(ids)); k = kv[..., :S * H].unflatten(-1, (S, H)); g = root((unit(x, 1e-20) * s.qk_weight * unit(k, 1e-20)).sum(-1, keepdim=True) * H ** -.5); return sg(g) * kv[..., S * H:].unsqueeze(-2)
 
+BLOCK = 2  # Kimi: a snapshot of the running sum is saved every BLOCK layers (12 in the released model)
+def recallres(vs, norm, proj):
+    """Attention residuals: a softmax over the saved vectors and the running sum decides what the next block reads."""
+    v = torch.stack(vs, -2); return ((unit(v, norm.eps) * norm.weight * proj.weight[0]).sum(-1).softmax(-1)[..., None] * v).sum(-2)
+class KLayer(nn.Module):
+    engram = ple = None
+    def __init__(s, l):
+        super().__init__(); s.l = l; s.self_attn = KDA(True) if l < 3 else GatedMLA(); s.mlp = Latent() if l else KMLP(32)
+        s.input_layernorm, s.post_attention_layernorm, s.self_attention_res_norm, s.mlp_res_norm = [Norm(H, eps=1e-5) for _ in range(4)]; s.self_attention_res_proj, s.mlp_res_proj = lin(H, 1), lin(H, 1)
+    def forward(s, x, saved):
+        h = recallres(saved + [x], s.self_attention_res_norm, s.self_attention_res_proj) if saved else x
+        if s.l % BLOCK == 0: saved = saved + [x]; x = 0
+        x = x + s.self_attn(s.input_layernorm(h)); h = recallres(saved + [x], s.mlp_res_norm, s.mlp_res_proj)
+        return x + s.mlp(s.post_attention_layernorm(h)), saved
+
 class Layer(nn.Module):
     def __init__(s, kind, l):
         super().__init__(); s.kind, s.l = kind, l
@@ -198,9 +245,10 @@ class Layer(nn.Module):
             s.input_layernorm, s.post_attention_layernorm = Norm(H, eps=e), Norm(H, eps=e); s.attn_hc, s.ffn_hc = Hyper(e), Hyper(e); s.engram = Engram() if kind == 'deepseek' and l == 1 else None
 class Mini(nn.Module):
     def __init__(s, kind):
-        super().__init__(); s.kind = kind; s.embed_tokens = nn.Embedding(len(V), H); s.embed_tokens.weight.data.mul_(.3); s.layers = nn.ModuleList([Layer(kind, l) for l in range(T4)]); s.lm_head = lin(H, len(V))
+        super().__init__(); s.kind = kind; s.embed_tokens = nn.Embedding(len(V), H); s.embed_tokens.weight.data.mul_(.3); s.layers = nn.ModuleList([KLayer(l) if kind == 'kimi' else Layer(kind, l) for l in range(T4)]); s.lm_head = lin(H, len(V))
         if kind == 'qwen4': s.hyper_connection_mixer = Gated(False)
-        else: s.norm = Norm(H, eps=1e-5 if kind == 'glm' else 1e-20)
+        else: s.norm = Norm(H, eps=1e-5 if kind in ('glm', 'kimi') else 1e-20)
+        if kind == 'kimi': s.output_attn_res_norm, s.output_attn_res_proj = Norm(H, eps=1e-5), lin(H, 1)
         for m in s.modules():
             if isinstance(m, nn.Linear): nn.init.normal_(m.weight, std=.15)
     def forward(s, ids):
@@ -212,6 +260,10 @@ class Mini(nn.Module):
                 for hc, f in ((L.attn_hyper_connection, L.linear_attn if L.l < 3 else L.self_attn), (L.mlp_hyper_connection, L.mlp)): m, w = hc(x); x = x + (f(m).unsqueeze(-2) * w.unsqueeze(-1)).flatten(-2)
                 s.hid.append(x.unflatten(-1, (S, H)))
             return s.lm_head(s.hyper_connection_mixer(x)[0])
+        if s.kind == 'kimi':
+            saved = []
+            for L in s.layers: x, saved = L(x, saved); s.hid.append(torch.stack(saved + [x], 2))
+            return s.lm_head(s.norm(recallres(saved + [x], s.output_attn_res_norm, s.output_attn_res_proj)))
         x = x.unsqueeze(2).expand(-1, -1, S, -1); pre = x.new_zeros(S); pre[0] = 1; sh = {}
         for L in s.layers:
             if L.engram is not None: x = x + L.engram(x, ids)

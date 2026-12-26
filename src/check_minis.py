@@ -1,5 +1,6 @@
-# Compares the page's JavaScript with train_minis.py, and train_minis.py with the official transformers classes (Qwen4, GLM).
-# Run export_minis.py first, then: python check_minis.py qwen4=path.half glm=path.half deepseek=path.half
+# Compares the page's JavaScript with train_minis.py, and train_minis.py with the official transformers classes (Qwen4, GLM)
+# See check_kimi.py for Kimi.
+# Run export_minis.py first, then: python check_minis.py qwen4=path.half glm=path.half deepseek=path.half kimi=path.half
 import sys, json, subprocess, os; here = os.path.dirname(os.path.abspath(__file__))
 ks=sys.argv[1:]; sys.argv=['x']; sys.path.insert(0,here)
 import torch, random

@@ -1,5 +1,5 @@
-// The three newer miniatures (Qwen4, GLM-5.3, DeepSeek-V4.1 designs). Four residual streams, experts, n-gram tables,
-// sparse and compressed attention. Checked against train_minis.py, which is checked against transformers.
+// The four newer miniatures (Qwen4, GLM-5.3, DeepSeek-V4.1, Kimi K3.1 designs). Four residual streams, attention residuals,
+// experts, n-gram tables, sparse and compressed attention. Checked against train_minis.py, which is checked against transformers.
 const nrm = (X, w, base = 0, eps = 1e-6) => X.map(r => { const s = Math.sqrt(dot(r, r) / r.length + eps); return r.map((v, i) => v / s * (w ? base + w[i] : 1)) });
 const nrmS = (X, w, H) => X.map(r => { const o = []; for (let i = 0; i < r.length; i += H) { const p = r.slice(i, i + H), s = Math.sqrt(dot(p, p) / H + 1e-6); p.forEach((v, j) => o.push(v / s * (1 + w[i + j]))) } return o });
 const flatS = xs => xs[0].map((_, t) => xs.flatMap(x => x[t])), splitS = (X, H) => [0, 1, 2, 3].map(s => cut(X, s * H, (s + 1) * H));
@@ -31,10 +31,10 @@ function qwenDelta(x, w, p) {
   L.qkv0 = matmul(x, L.W); L.b0 = matmul(x, w.W(p + 'in_proj_b.weight')); L.a0 = matmul(x, w.W(p + 'in_proj_a.weight')); L.beta = L.b0.map(r => r.map(sig)); L.keep = L.a0.map(r => r.map((v, h) => Math.exp(-A[h] * softplus(v + dt[h]))));
   L.z = matmul(x, w.W(p + 'in_proj_z.weight')); L.rates = (t, h) => Array(8).fill(L.keep[t][h]); return memoryMix(L, x.length, 8, 16, () => [0, 8]);
 }
-function kda(x, w, p) {
+function kda(x, w, p, full) {
   const Ws = ['q', 'k', 'v'].map(n => w.W(p + n + '_proj.weight')), L = {W: Ws[0].map((_, i) => Ws.flatMap(M => M[i])), conv: w.v(p + 'conv1d.weight'), nw: w.v(p + 'o_norm.weight'), Wo: w.W(p + 'o_proj.weight'), eps: 1e-5, rows: 1}, A = L.A = w.v(p + 'forget_gate.A_log').map(Math.exp), dt = L.dt = w.v(p + 'forget_gate.dt_bias');
   L.qkv0 = matmul(x, L.W); L.b0 = matmul(x, w.W(p + 'b_proj.weight')); L.beta = L.b0.map(r => r.map(sig)); L.a0 = matmul(matmul(x, w.W(p + 'forget_gate.f_a_proj.weight')), w.W(p + 'forget_gate.f_b_proj.weight'));
-  L.keep = L.a0.map(r => r.map((v, j) => Math.exp(-5 * sig(A[j >> 3] * (v + dt[j]))))); L.z = matmul(matmul(x, w.W(p + 'g_a_proj.weight')), w.W(p + 'g_b_proj.weight')); L.rates = (t, h) => L.keep[t].slice(h * 8, h * 8 + 8);
+  L.keep = L.a0.map(r => r.map((v, j) => Math.exp(-5 * sig(A[j >> 3] * (v + dt[j]))))); L.z = full ? matmul(x, w.W(p + 'g_proj.weight')) : matmul(matmul(x, w.W(p + 'g_a_proj.weight')), w.W(p + 'g_b_proj.weight')); L.rates = (t, h) => L.keep[t].slice(h * 8, h * 8 + 8);
   return memoryMix(L, x.length, 8, 32, h => [h * 8, 16 + h * 8]);
 }
 // which complete groups each token reads: the best BUD by index score
@@ -79,13 +79,47 @@ function windowAttn(x, w, p, l, sh) {
   const oa = w.v(p + 'wo_a'); L.g = L.o.map(r => { const o = []; for (let g = 0; g < 2; g++) for (let i = 0; i < 8; i++) { let s = 0; for (let j = 0; j < 16; j++) s += r[g * 16 + j] * oa[g * 128 + i * 16 + j]; o.push(s) } return o }); L.out = matmul(L.g, L.Wo);
   const m = avg(L.heads); L.read = m.map(r => r.slice(0, T)); L.readC = L.comp ? m.map(r => r.slice(T)) : null; return L;
 }
-function dense(x, w, p, lim) { const L = {Wg: w.W(p + 'gate_proj.weight'), Wu: w.W(p + 'up_proj.weight'), Wd: w.W(p + 'down_proj.weight')}, a = v => lim ? Math.min(10, v) : v, b = v => lim ? clamp(v, -10, 10) : v; L.mg = matmul(x, L.Wg); L.ma = L.mg.map(r => r.map(v => silu(a(v)))); L.mu = matmul(x, L.Wu); L.mp = L.ma.map((r, i) => r.map((v, j) => v * b(L.mu[i][j]))); L.mo = matmul(L.mp, L.Wd); return L }
+const situ = g => 4 * Math.tanh(g / 4) * sig(g), bend = u => 25 * Math.tanh(u / 25); // Kimi's activation: a SiLU that levels off
+function dense(x, w, p, lim) { const L = {Wg: w.W(p + 'gate_proj.weight'), Wu: w.W(p + 'up_proj.weight'), Wd: w.W(p + 'down_proj.weight')}, a = v => lim ? Math.min(10, v) : v, b = v => lim ? clamp(v, -10, 10) : v; L.mg = matmul(x, L.Wg); L.ma = L.mg.map(r => r.map(v => lim === 'situ' ? situ(v) : silu(a(v)))); L.mu = matmul(x, L.Wu); L.mp = L.ma.map((r, i) => r.map((v, j) => v * (lim === 'situ' ? bend(L.mu[i][j]) : b(L.mu[i][j])))); L.mo = matmul(L.mp, L.Wd); return L }
 function moe(x, w, p, kind) {
   const q = kind === 'qwen4', L = {Wr: w.W(p + 'gate.weight')}, up = w.W(p + 'experts.gate_up_proj'), dn = w.W(p + 'experts.down_proj'), scale = {qwen4: 1, glm: 2.5, deepseek: 1.5}[kind]; L.r = matmul(x, L.Wr); L.p = L.r.map(r => q ? softmax(r) : r.map(v => kind === 'glm' ? sig(v) : Math.sqrt(softplus(v)))); L.scale = scale;
   L.top = L.p.map(r => [...r.keys()].sort((a, b) => r[b] - r[a]).slice(0, 2)); L.w = L.p.map((r, t) => { const s = L.top[t].reduce((a, e) => a + r[e], 0); return r.map((v, e) => L.top[t].includes(e) ? v / s * scale : 0) });
   L.runs = x.map((r, t) => L.top[t].map(e => { const g = matmul([r], cut(up, e * 32, e * 32 + 16))[0], u = matmul([r], cut(up, e * 32 + 16, e * 32 + 32))[0], m = g.map((v, j) => q ? silu(v) * u[j] : silu(Math.min(10, v)) * clamp(u[j], -10, 10)); return {e, w: L.w[t][e], g, u, m, y: matmul([m], cut(dn, e * 16, e * 16 + 16))[0]} }));
   L.shared = dense(x, w, p + (q ? 'shared_expert.' : 'shared_experts.'), !q); L.sg = q ? matmul(x, w.W(p + 'shared_expert_gate.weight')).map(r => sig(r[0])) : x.map(() => 1);
   L.mo = x.map((_, t) => L.shared.mo[t].map((v, j) => v * L.sg[t] + L.runs[t].reduce((s, z) => s + z.w * z.y[j], 0))); return L;
+}
+// Kimi: attention over the best 5 single tokens. Q, K and V come from squeezed vectors, the last 2 numbers of K are shared by all heads
+const PICK1 = 5;
+function gatedMla(x, w, p) {
+  const T = x.length, i = p + 'indexer.', L = {sparse: 1, squeeze: 1, single: 1, Wa: w.W(p + 'q_a_proj.weight'), Wb: w.W(p + 'q_b_proj.weight'), Wc: w.W(p + 'kv_a_proj_with_mqa.weight'), We: w.W(p + 'kv_b_proj.weight'), Wg: w.W(p + 'g_proj.weight'), Wo: w.W(p + 'o_proj.weight')};
+  L.qr0 = matmul(x, L.Wa); L.qr = nrm(L.qr0, w.v(p + 'q_a_layernorm.weight')); L.q0 = matmul(L.qr, L.Wb); L.c0 = matmul(x, L.Wc); L.c = nrm(cut(L.c0, 0, 8), w.v(p + 'kv_a_layernorm.weight')); L.kr = cut(L.c0, 8, 10); L.kv = matmul(L.c, L.We);
+  const qi = matmul(L.qr, w.W(i + 'wq_b.weight')), kw = w.v(i + 'k_norm.weight'), kb = w.v(i + 'k_norm.bias'), wt = matmul(x, w.W(i + 'weights_proj.weight'));
+  L.ik = matmul(x, w.W(i + 'wk.weight')).map(r => { const m = r.reduce((a, b) => a + b) / 8, s = Math.sqrt(r.reduce((a, b) => a + (b - m) ** 2, 0) / 8 + 1e-6); return r.map((v, j) => (v - m) / s * kw[j] + kb[j]) }); L.iq = [0, 1].map(h => cut(qi, h * 8, h * 8 + 8));
+  L.iscore = x.map((_, t) => L.ik.map(k => L.iq.reduce((s, q, h) => s + Math.max(0, dot(q[t], k) / Math.sqrt(8)) * wt[t][h] / Math.SQRT2, 0)));
+  L.chosen = L.iscore.map((r, t) => { const o = [...Array(t + 1).keys()].sort((a, b) => r[b] - r[a]).slice(0, PICK1); return r.map((_, j) => o.includes(j)) }); L.see = (t, j) => L.chosen[t][j]; L.o = zeros(T, 32);
+  L.heads = [0, 1, 2, 3].map(h => { const H = {q: cut(L.q0, h * 8, h * 8 + 8), k: cut(L.kv, h * 14, h * 14 + 6).map((r, t) => [...r, ...L.kr[t]]), v: cut(L.kv, h * 14 + 6, h * 14 + 14)}; H.score = H.q.map(a => H.k.map(b => dot(a, b) / Math.sqrt(8))); H.att = H.score.map((r, t) => maskSoft(r, j => L.see(t, j))); H.o = matmul(H.att, H.v); H.o.forEach((r, t) => r.forEach((z, j) => L.o[t][h * 8 + j] = z)); return H });
+  L.v = L.heads[0].v; L.k0 = L.heads[0].k; L.read = avg(L.heads); L.gate = matmul(x, L.Wg).map(r => r.map(sig)); L.g = mul(L.o, L.gate); L.out = matmul(L.g, L.Wo); return L;
+}
+// Kimi: the chosen experts work on a vector squeezed to half its width
+function latentMoe(x, w, p) {
+  const L = {latent: 1, scale: 1, Wr: w.W(p + 'gate.weight'), Wl: w.W(p + 'routed_expert_down_proj.weight'), Wb: w.W(p + 'routed_expert_up_proj.weight'), ln: w.v(p + 'routed_expert_norm.weight')}, up = w.W(p + 'experts.gate_up_proj'), dn = w.W(p + 'experts.down_proj'); L.r = matmul(x, L.Wr); L.p = L.r.map(r => r.map(sig));
+  L.top = L.p.map(r => [...r.keys()].sort((a, b) => r[b] - r[a]).slice(0, 2)); L.w = L.p.map((r, t) => { const s = L.top[t].reduce((a, e) => a + r[e], 0); return r.map((v, e) => L.top[t].includes(e) ? v / s : 0) }); L.z = matmul(x, L.Wl);
+  L.runs = L.z.map((r, t) => L.top[t].map(e => { const g = matmul([r], cut(up, e * 32, e * 32 + 16))[0], u = matmul([r], cut(up, e * 32 + 16, e * 32 + 32))[0], m = g.map((v, j) => situ(v) * bend(u[j])); return {e, w: L.w[t][e], g, u, m, y: matmul([m], cut(dn, e * 8, e * 8 + 8))[0]} }));
+  L.mixd = L.runs.map(u => u[0].y.map((_, j) => u.reduce((s, z) => s + z.w * z.y[j], 0))); L.mn = nrm(L.mixd, L.ln, 0, 1e-5); L.back = matmul(L.mn, L.Wb); L.shared = dense(x, w, p + 'shared_experts.', 'situ'); L.mo = add(L.back, L.shared.mo); return L;
+}
+// Kimi's skip connection. One running sum collects results; every 2 layers it is saved and a new one starts. Each block reads a softmax-weighted mix of everything saved plus the sum.
+const SAVE = 2;
+function runKimi(ids, P, c, off) {
+  const w = reader(P), T = ids.length, E = w.m('embed_tokens.weight'), U = w.m('lm_head.weight'), R = {ids, E, U, emb: ids.map(i => E[i].slice()), layers: [], four: 1, recall: 1}, z0 = zeros(T, 16); let saved = [], sum = R.emb;
+  const recall = (xs, n, normName) => { const nw = w.v(n + '_norm.weight'), pw = w.v(n + '_proj.weight'), h = {xs, wn: w.v(normName)}; h.score = ids.map((_, t) => xs.map(x => { const s = Math.sqrt(dot(x[t], x[t]) / 16 + 1e-5); return x[t].reduce((a, v, j) => a + v / s * nw[j] * pw[j], 0) })); h.use = xs.length > 1 ? h.score.map(softmax) : ids.map(() => [1]); h.x0 = ids.map((_, t) => z0[0].map((_, j) => xs.reduce((a, x, i) => a + x[t][j] * h.use[t][i], 0))); h.x = nrm(h.x0, h.wn, 0, 1e-5); return h };
+  for (let l = 0; l < 4; l++) {
+    const p = `layers.${l}.`, a = p + 'self_attn.', L = {type: c.types[l], saves: l % SAVE === 0}; R.layers.push(L); L.xs = [...saved, sum];
+    const h1 = L.h1 = recall(L.xs, p + 'self_attention_res', p + 'input_layernorm.weight'); L.mix = l < 3 ? kda(h1.x, w, a, true) : gatedMla(h1.x, w, a); h1.d = off.mix ? z0 : L.mix.out;
+    if (L.saves) { saved = L.xs; sum = z0 } if (off.skip) { saved = saved.map(() => z0); sum = z0 } h1.sum0 = sum; sum = add(sum, h1.d); L.mids = [...saved, sum];
+    const h2 = L.h2 = recall(L.mids, p + 'mlp_res', p + 'post_attention_layernorm.weight'); L.ff = l ? latentMoe(h2.x, w, p + 'mlp.') : dense(h2.x, w, p + 'mlp.', 'situ'); h2.d = off.mlp ? z0 : L.ff.mo;
+    if (off.skip) { saved = saved.map(() => z0); sum = z0 } h2.sum0 = sum; sum = add(sum, h2.d); L.ys = [...saved, sum]; L.n1 = h1.x; L.n2 = h2.x; h1.sum = L.mids.at(-1); h2.sum = sum; if (L.ff.mg) Object.assign(L, L.ff);
+  }
+  R.xs = [...saved, sum]; R.hm = recall(R.xs, 'output_attn_res', 'norm.weight'); R.h = R.hm.x; R.last = R.hm.use; R.logits = U.map(e => dot(e, R.h[T - 1])); return R;
 }
 // four streams into one input. xs: [stream][token][number]
 function gated(xs, w, p, H, combine = true) {
@@ -102,6 +136,7 @@ function ngram(ids, w, p, c) {
   N.e = N.rows.map(r => r.flatMap(i => E[i])); return N;
 }
 function run4(ids, P, c, off = {}) {
+  if (c.kind === 'kimi') return runKimi(ids, P, c, off);
   const w = reader(P), kind = c.kind, H = 16, T = ids.length, E = w.m('embed_tokens.weight'), U = w.m('lm_head.weight'), q4 = kind === 'qwen4', eps = kind === 'glm' ? 1e-5 : 1e-20, R = {ids, E, U, emb: ids.map(i => E[i].slice()), layers: [], four: 1}, z0 = zeros(T, H);
   let xs = [0, 1, 2, 3].map(() => R.emb), pre = ids.map(() => [1, 0, 0, 0]); const sh = {};
   for (let l = 0; l < 4; l++) {
